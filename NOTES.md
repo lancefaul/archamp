@@ -18,7 +18,7 @@ and the `allowScripts` entry in `package.json` changes nothing for it (it only k
 the list current). Run `node node_modules/electron/install.js` after installing (as
 above), in every checkout that runs it.
 
-Versions: Electron 44.13.3 (bundles Node 24.24), webamp 2.3.1, dbus-native 0.15.2
+Versions: Electron 44.13.4 (bundles Node 24.24), webamp 2.3.1, dbus-native 0.15.2
 (needs Node 22.12 or newer, which Electron's bundled Node covers). MPRIS needs a
 D-Bus session bus; without one archamp still runs, just without media keys.
 
@@ -469,6 +469,10 @@ asynchronously from it, or it deadlocks waiting on itself.
   asked for (2026-12-18, 8 failures, against 1 when run alone).
   That is plain `npm test`: `test:headless` runs have a bus and a display each, and three side by side
   (started 3 s apart) were all green (2026-12-31).
+  Keep the few seconds between starts: two `xvfb-run -a` started together can take the same display, and the
+  one that finishes first closes it under the other (39 failures from the sixth test on, 2026-12-31).
+  At load average 115 the restart test came back Stopped once, on 44.13.4 (#21); alone it passed 6 of 6 on
+  44.13.3 and 44.13.4 alike.
 - **`test/mpris-conformance.mjs` can fail a single, different test on a clean run** (a saved EQ
   file read while still 0 bytes: wait for the bytes, not the name). These are
   timing races against a live player, not regressions; the waits in that file are what to tighten.

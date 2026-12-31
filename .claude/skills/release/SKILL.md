@@ -45,3 +45,16 @@ release and nothing else — never push the private history there.
    right after `gh release create`), read `gh release list -R lancefaul/archamp`
    again, then let an older install offer the update. To tell whether a build
    carries a commit, compare the asar's contents, never the AppImage's hash.
+
+## GitHub Packages, for the apps that embed archamp
+
+Separate from the public release, and only when asked. The package is private; an embedding app pins
+an exact version, so publishing changes nothing until that app is bumped.
+
+1. From the tag's tree, not the checkout (another session may have moved it):
+   `P=$(mktemp -d); git archive vX.Y.Z | tar -x -C $P; cd $P`, then with
+   `NODE_AUTH_TOKEN=$(gh auth token)` set: `npm publish --dry-run --ignore-scripts` (a new `.js` file
+   must be in the list), then without `--dry-run`. A version can't be published twice.
+2. In the app: raise the pin, `npm install --package-lock-only --ignore-scripts` (only archamp should
+   move), and start it as the app does (`--instance=<name>`) under `xvfb-run` and `test/session-bus.conf`
+   before merging. That app's own install steps make it live.
