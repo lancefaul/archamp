@@ -52,3 +52,26 @@ Paused / Stopped ──Play, or a track picked──► Starting ──element s
 - Tested in `test/play-guard.test.mjs` (each order of start and pause) and in
   `test/mpris-conformance.mjs`, "a pause right after a track change holds",
   "a pause right after skipping from paused holds" and "skipping while the first track starts plays the next".
+
+## Taking up a restored session (`resumeWhenLoaded`, `mindTheLoading` in `renderer.js`)
+
+```
+launch ──saved place──► Loading (`loading` set) ──track loaded──► Resumable, reported Paused ──Play──► Playing
+                          │                                          └──Stop, or a track picked──► left behind
+                          └──Stop, or a track picked──► place dropped
+```
+
+- **Loading** reports Stopped at 0 and lasts as long as the track takes. Startup waits 5 s for it at most,
+  then goes on; the place is still taken up when the track arrives. Play meanwhile starts at the place too.
+- **Invariant:** a session saved during Loading keeps the old place (`loading.at`), never the player's 0, so
+  quitting before the track arrived loses nothing. Nor does the only (or last) track being unreadable this
+  time: webamp stops then too, and `loading.failed` marks that one stop as nobody's choice. The next one is.
+- **Invariant:** what is chosen during Loading stands. A stop or a track picked (the same one too) drops the
+  place; a jump moves it (possible only in the moment the length is known and the track isn't there yet: untested).
+- **Invariant:** the seek waits for the audio element's `loadedmetadata`, not for webamp's length, which another
+  request may have found first: a seek before the element has the track lands at 0.
+- **Closing with the player's own button** sends a Stop first, so the session is saved before it
+  (`onWillClose`) and not again after.
+- Tested in `test/mpris-conformance.mjs`: "a restart comes back where it left off, paused", "a restart finds its
+  place again when the track is slow to load", "a stop while the track is slow to load stands", "a track that
+  can't be read this time keeps its place", "a stop after a track couldn't be read stands" and "closing it with its own button keeps the place".

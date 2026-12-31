@@ -544,7 +544,7 @@ function sessionSnapshot(webamp) {
     version: 1,
     tracks,
     current: Math.max(0, trackOrder.indexOf(currentTrack)),
-    position: Math.max(0, Math.round(state.media.timeElapsed ?? 0)),
+    position: Math.max(0, Math.round(loading?.at ?? state.media.timeElapsed ?? 0)),
     volume: Math.round(state.media.volume ?? 100),
     shuffle: Boolean(state.media.shuffle),
     repeat: Boolean(state.media.repeat),
@@ -564,7 +564,9 @@ async function readSession() {
 function watchSession(webamp) {
   let last = null;
   let changed = false;
+  let closing = false;
   const save = () => {
+    if (closing) return;
     changed = false;
     const snapshot = sessionSnapshot(webamp);
     const json = JSON.stringify(snapshot);
@@ -583,18 +585,10 @@ function watchSession(webamp) {
   }, 2000);
   // Quitting saves first, however little has happened since the last write.
   window.addEventListener("beforeunload", save);
-}
-
-// Waits for a track to say how long it is, which is when it can be seeked.
-function trackLength(webamp, id, within = 5000) {
-  const deadline = performance.now() + within;
-  return new Promise((resolve) => {
-    const check = () => {
-      const length = webamp.store.getState().tracks[id]?.duration ?? 0;
-      if (length > 0 || performance.now() > deadline) resolve(length);
-      else setTimeout(check, 100);
-    };
-    check();
+  // The player's own close button stops it first, which is not where it was.
+  webamp.onWillClose(() => {
+    save();
+    closing = true;
   });
 }
 
@@ -603,6 +597,63 @@ function trackLength(webamp, id, within = 5000) {
 // no such state — it readies a track without playing it, and calls that
 // stopped — so archamp says which it is, until the player leaves it.
 let resumable = false;
+
+// The restored track while it is still loading: the place it is to be taken up
+// at, in seconds. Loading can take a while (a slow disk, an ALAC file decoded
+// again), and until then the player is at 0 without having lost its place.
+let loading = null; // { at, failed, end() }
+
+// What is chosen meanwhile stands when the track arrives: a jump moves the
+// place, and a stop or a track picked (the same one from the start, too) drops
+// it. A track that can't be read ends in a stop as well, or in another go at it
+// on repeat, but nobody chose that one.
+const CHOICES = new Set(["STOP", "PLAY_TRACK", "BUFFER_TRACK"]);
+const mindTheLoading = (store) => (next) => (action) => {
+  const before = store.getState().playlist.currentTrack;
+  const result = next(action);
+  if (loading == null) return result;
+  const { playlist, tracks } = store.getState();
+  if (playlist.currentTrack !== before) loading.end();
+  else if (action.type === "SEEK_TO_PERCENT_COMPLETE") {
+    loading.at = (action.percent / 100) * (tracks[before]?.duration ?? 0);
+  } else if (CHOICES.has(action.type)) {
+    if (loading.failed) loading.failed = false;
+    else loading.end();
+  }
+  return result;
+};
+
+// Takes the track up at its place once the audio element has it, which is when
+// it can be seeked: webamp may know its length before that. Resolves then, or
+// after a few seconds, so a slow track doesn't hold up the window.
+function resumeWhenLoaded(webamp, position, within = 5000) {
+  const audio = findInWebampMedia(webamp, HTMLAudioElement);
+  if (audio == null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const takeUp = () => {
+      const { at } = loading;
+      loading.end();
+      if (!(at > 0 && audio.duration > at)) return;
+      webamp.seekToTime(at);
+      resumable = true;
+    };
+    const fail = () => {
+      loading.failed = true;
+      resolve();
+    };
+    const end = () => {
+      loading = null;
+      audio.removeEventListener("loadedmetadata", takeUp);
+      audio.removeEventListener("error", fail, true);
+      resolve();
+    };
+    loading = { at: position, failed: false, end };
+    audio.addEventListener("loadedmetadata", takeUp);
+    // Captured, to be ahead of webamp's own listener, which does the stopping.
+    audio.addEventListener("error", fail, true);
+    setTimeout(resolve, within);
+  });
+}
 
 async function restoreSession(webamp) {
   const saved = await readSession();
@@ -618,12 +669,7 @@ async function restoreSession(webamp) {
   // Readied rather than played: archamp comes back showing what it was on,
   // and one press carries on from where it stopped.
   webamp.store.dispatch({ type: "BUFFER_TRACK", id });
-  if (saved.position <= 0) return;
-  const length = await trackLength(webamp, id);
-  if (length > saved.position) {
-    webamp.seekToTime(saved.position);
-    resumable = true;
-  }
+  if (saved.position > 0) await resumeWhenLoaded(webamp, saved.position);
 }
 
 function restoreEqualizer(webamp) {
@@ -2609,7 +2655,7 @@ if (!Webamp.browserIsSupported()) {
         return null;
       },
       // A private webamp option, but the only way to observe skin changes and seeks.
-      __customMiddlewares: [skinTracker.middleware, stopWhenNothingToSkipTo, playWhenSkippingAStart(() => webamp), mpris.middleware],
+      __customMiddlewares: [skinTracker.middleware, stopWhenNothingToSkipTo, playWhenSkippingAStart(() => webamp), mindTheLoading, mpris.middleware],
     });
 
     webamp.onClose(() => {

@@ -14,7 +14,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -155,14 +155,14 @@ before(async () => {
 // Starts archamp on the test's profile and waits for it to reach the bus.
 // Used again by the restart test, which is the only way to see what archamp
 // comes back as.
-async function launch(extra = []) {
+async function launch(extra = [], env = {}) {
   // Whatever archamp names are already taken: an archamp of your own may be
   // running, and this test's must not be confused with it.
   const taken = new Set(await archampNames());
 
   app = spawn(path.join(appDir, "node_modules", ".bin", "electron"), [appDir, `--user-data-dir=${profile}`, "--mute-audio", ...extra], {
     cwd: appDir,
-    env: { ...process.env, XDG_STATE_HOME: stateHome },
+    env: { ...process.env, XDG_STATE_HOME: stateHome, ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
   // Kept for when a run has to be debugged: ARCHAMP_TEST_LOG=/tmp/x.log npm test
@@ -774,6 +774,105 @@ test("a restart comes back where it left off, paused", async () => {
   await call(PLAYER, "Play");
   assert.equal(await waitFor("playback", async () => (await get(PLAYER, "PlaybackStatus")) === "Playing"), true);
   await set(PLAYER, "Volume", "d", 0);
+});
+
+// A slow disk, or an Apple Lossless file that has to be decoded again: the place
+// is found once the track is there, however long that takes, and not forgotten
+// meanwhile. The decoder stands in for the wait.
+let slowFile;
+let slowDecoder;
+async function leaveSlowTrackAt(seconds) {
+  const slow = path.join(profile, "slow");
+  slowFile = path.join(slow, "Slow.m4a");
+  slowDecoder = path.join(slow, "ffmpeg");
+  await mkdir(slow, { recursive: true });
+  await run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=20", "-c:a", "alac", "-metadata", "title=Slow", "-y", slowFile]);
+  await writeFile(slowDecoder, '#!/bin/sh\nsleep 8\nexec ffmpeg "$@"\n', { mode: 0o755 });
+  await call(PLAYER, "OpenUri", "s", pathToFileURL(slowFile).href);
+  await waitFor("the track", async () => (await currentTitle()) === "Slow");
+  await becomes("playback", PLAYER, "PlaybackStatus", "Playing");
+  await call(PLAYER, "Pause");
+  await becomes("the pause", PLAYER, "PlaybackStatus", "Paused");
+  await call(PLAYER, "SetPosition", "ox", await currentTrackId(), seconds * 1e6);
+  await waitFor("the seek", async () => (await get(PLAYER, "Position")) >= seconds * 1e6);
+}
+async function relaunchSlowly() {
+  await quit();
+  await rm(path.join(profile, "decoded"), { recursive: true, force: true });
+  await launch([], { ARCHAMP_FFMPEG: slowDecoder });
+}
+const slowTrackDecoded = () => waitFor("the track to be decoded", async () =>
+  (await readdir(path.join(profile, "decoded")).catch(() => [])).some((name) => name.endsWith(".flac")));
+async function comesBackAt(seconds) {
+  await becomes("the status", PLAYER, "PlaybackStatus", "Paused");
+  const position = await get(PLAYER, "Position");
+  assert.ok(near(position / 1e6, seconds, 1), `came back at ${position}`);
+}
+
+test("a restart finds its place again when the track is slow to load", async () => {
+  await leaveSlowTrackAt(12);
+  // Quit while it is still loading, long enough in to have saved the session
+  // again: the place must survive that too.
+  await relaunchSlowly();
+  await sleep(2500);
+  await relaunchSlowly();
+  await comesBackAt(12);
+});
+
+test("a stop while the track is slow to load stands", async () => {
+  await leaveSlowTrackAt(12);
+  await relaunchSlowly();
+  await call(PLAYER, "Stop");
+  await slowTrackDecoded();
+  await sleep(1000);
+  assert.equal(await get(PLAYER, "PlaybackStatus"), "Stopped");
+  assert.equal(await get(PLAYER, "Position"), 0);
+});
+
+test("a track that can't be read this time keeps its place", async () => {
+  await leaveSlowTrackAt(12);
+  await quit();
+  await rename(slowFile, `${slowFile}.away`);
+  await launch();
+  await sleep(2500);
+  await quit();
+  await rename(`${slowFile}.away`, slowFile);
+  await launch();
+  await comesBackAt(12);
+});
+
+test("a stop after a track couldn't be read stands", async () => {
+  await leaveSlowTrackAt(12);
+  await quit();
+  await rename(slowFile, `${slowFile}.away`);
+  await launch();
+  await sleep(1000);
+  await call(PLAYER, "Stop");
+  await sleep(500);
+  await quit();
+  await rename(`${slowFile}.away`, slowFile);
+  await launch();
+  await waitFor("the track", async () => (await currentTitle()) === "Slow");
+  await sleep(1000);
+  assert.equal(await get(PLAYER, "PlaybackStatus"), "Stopped");
+  assert.equal(await get(PLAYER, "Position"), 0);
+});
+
+// webamp's close button stops the player before closing it.
+test("closing it with its own button keeps the place", async () => {
+  await leaveSlowTrackAt(12);
+  await quit();
+  await launch(["--remote-debugging-port=0"]);
+  await comesBackAt(12);
+  const [port] = (await readFile(path.join(profile, "DevToolsActivePort"), "utf8")).split("\n");
+  const pages = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
+  const socket = new WebSocket(pages.find((page) => page.url.endsWith("index.html")).webSocketDebuggerUrl);
+  await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+  const going = app;
+  socket.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression: 'document.querySelector("#title-bar #close").click()' } }));
+  await waitFor("archamp to go", () => going.exitCode !== null, 20000);
+  await launch();
+  await comesBackAt(12);
 });
 
 test("one track arriving or leaving is announced as that one track", async () => {

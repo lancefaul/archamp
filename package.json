@@ -2,7 +2,7 @@
   "name": "@lancefaul/archamp",
   "productName": "archamp",
   "desktopName": "archamp.desktop",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "description": "A real Winamp, as a native desktop app — built on the webamp library, wrapped in Electron.",
   "repository": {
     "type": "git",

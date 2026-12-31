@@ -471,8 +471,11 @@ asynchronously from it, or it deadlocks waiting on itself.
   (started 3 s apart) were all green (2026-12-31).
   Keep the few seconds between starts: two `xvfb-run -a` started together can take the same display, and the
   one that finishes first closes it under the other (39 failures from the sixth test on, 2026-12-31).
-  At load average 115 the restart test came back Stopped once, on 44.13.4 (#21); alone it passed 6 of 6 on
-  44.13.3 and 44.13.4 alike.
+  At load average 115 the restart test came back Stopped once (#21). That was the app: it gave the track 5 s to
+  load, then dropped the saved place and saved 0 over it. Fixed 2026-12-31 (`resumeWhenLoaded`); `ARCHAMP_FFMPEG`
+  pointed at a script that sleeps, with an ALAC file, makes any track slow to load without loading the machine.
+  Found beside it: webamp's close button stops the player before closing, so closing with it forgot the place of
+  any track. MPRIS `Quit` doesn't do that, which is why no test had seen it; that one clicks the button over CDP.
 - **`test/mpris-conformance.mjs` can fail a single, different test on a clean run** (a saved EQ
   file read while still 0 bytes: wait for the bytes, not the name). These are
   timing races against a live player, not regressions; the waits in that file are what to tighten.
