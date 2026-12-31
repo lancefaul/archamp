@@ -1,11 +1,31 @@
 {
-  "name": "archamp",
-  "version": "1.1.1",
-  "description": "A real Winamp, as a native desktop app \u2014 built on the webamp library, wrapped in Electron.",
+  "name": "@lancefaul/archamp",
+  "productName": "archamp",
+  "desktopName": "archamp.desktop",
+  "version": "1.2.2",
+  "description": "A real Winamp, as a native desktop app — built on the webamp library, wrapped in Electron.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lancefaul/archamp.git"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
+  "files": [
+    "*.js",
+    "*.html",
+    "build/icon.png",
+    "build/icon.svg",
+    "build/icon-bare.svg",
+    "build/icon-tray.svg",
+    "build/icon-tray.png",
+    "LICENSE"
+  ],
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node --test --test-timeout=180000 test/releases.test.mjs test/restart.test.mjs test/trayhost.test.mjs test/theme.test.mjs test/hyprland.test.mjs test/audio-output.test.mjs test/mpris-conformance.mjs",
+    "test": "node --test --test-timeout=180000 test/releases.test.mjs test/restart.test.mjs test/trayhost.test.mjs test/theme.test.mjs test/hyprland.test.mjs test/audio-output.test.mjs test/play-guard.test.mjs test/alac.test.mjs test/mpris-conformance.mjs",
+    "test:headless": "env -u WAYLAND_DISPLAY -u HYPRLAND_INSTANCE_SIGNATURE -u XDG_SESSION_TYPE -u ELECTRON_OZONE_PLATFORM_HINT -u OZONE_PLATFORM -u GDK_BACKEND xvfb-run -a dbus-run-session --config-file=test/session-bus.conf -- npm test",
     "dist": "electron-builder --linux AppImage"
   },
   "keywords": [
@@ -19,19 +39,20 @@
   "type": "commonjs",
   "dependencies": {
     "dbus-native": "^0.15.2",
-    "music-metadata": "^11.15.0",
+    "music-metadata": "^11.16.1",
     "webamp": "^2.3.1"
   },
   "allowScripts": {
-    "electron@44.3.0": true
+    "electron@44.13.3": true
   },
   "devDependencies": {
-    "electron": "^44.3.0",
+    "electron": "^44.13.3",
     "electron-builder": "^26.15.3"
   },
   "build": {
     "appId": "com.lancefaul.archamp",
     "productName": "archamp",
+    "executableName": "archamp",
     "artifactName": "archamp-${arch}.AppImage",
     "files": [
       "*.js",
@@ -60,6 +81,17 @@
           "StartupWMClass": "archamp",
           "MimeType": "audio/mpeg;audio/flac;audio/ogg;audio/opus;audio/wav;audio/mp4;audio/aac;audio/x-flac;audio/x-m4a;audio/x-wav;audio/x-mpegurl;"
         }
+      }
+    }
+  },
+  "overrides": {
+    "app-builder-lib": {
+      "semver@~7.7": "^7.8.6",
+      "tar@7": "^8.2.2",
+      "minimatch@10": "^11.0.25",
+      "plist@3": "^5.0.1",
+      "@electron/universal": {
+        "minimatch@9": "^11.0.25"
       }
     }
   }

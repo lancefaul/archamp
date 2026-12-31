@@ -44,7 +44,7 @@ test("an answer that is not a list of names is no", () => {
 // nowhere is the no-session-bus case, and dbus-native reports that on the
 // connection underneath rather than on the bus, where an unhandled 'error'
 // would take archamp down on startup.
-const ask = 'require("./trayhost.js").trayHostAvailable().then((y) => { console.log(y); process.exit(0); });';
+const ask = 'require("./trayhost.js").trayHostAvailable().then((y) => { process.stdout.write(String(y)); process.exit(0); });';
 
 test("a bus with no tray host on it answers no", async () => {
   const { stdout } = await run("dbus-run-session", ["--", process.execPath, "-e", ask], {

@@ -5,6 +5,8 @@ const fsSync = require("fs");
 const { pathToFileURL } = require("url");
 const { readTheme, watchTheme } = require("./theme");
 const { registerMuseumScheme, installMuseum } = require("./museum");
+const { installAlac } = require("./alac");
+const { AUDIO_EXTENSIONS } = require("./audio-types");
 const { startMpris, tracksForUri, tracksForUris, writeEmbeddedArt, playlistOpened, playlistsFolder, musicFolder, openedPlaylistUri } = require("./mpris");
 const desktop = require("./desktop");
 const settings = require("./settings");
@@ -12,11 +14,24 @@ const updater = require("./updater");
 const restart = require("./restart");
 const trayhost = require("./trayhost");
 const hyprland = require("./hyprland");
+const instance = require("./instance");
 
+// An embedded copy (instance.js) keeps its settings, and so its single-instance lock, apart from the
+// archamp you run yourself. Before the lock: Electron keys the lock on this folder.
+if (instance.embedded) app.setPath("userData", path.join(app.getPath("appData"), `archamp-${instance.name}`));
+
+// A mistyped --instance must not run as your own archamp (your settings, your
+// lock, your window): it stops instead (instance.js).
+if (instance.invalid) {
+  console.error("[archamp] --instance must be lowercase letters and digits, starting with a letter");
+  app.exit(2);
+} else if (instance.embedded && process.argv.includes("--remove-desktop-integration")) {
+  // An embedded copy never made a desktop entry; the one there is your own archamp's.
+  app.exit(0);
 // Undoing the desktop entry is the only thing archamp does without starting:
 // it is what an uninstall looks like for an AppImage, which is a file the
 // user is about to delete.
-if (process.argv.includes("--remove-desktop-integration")) {
+} else if (process.argv.includes("--remove-desktop-integration")) {
   app.whenReady().then(async () => {
     await desktop.remove();
     console.log("[archamp] desktop entry and icon removed");
@@ -107,7 +122,8 @@ function rememberSize(size) {
 // something else is doing the controlling and Winamp's window is in the way.
 // `--hidden` hides this launch alone; `--show` overrides a remembered
 // "keep hidden", which is the way back for anyone without the plugin.
-let hidden = process.argv.includes("--hidden") || (settings.keepHidden() && !process.argv.includes("--show"));
+// An embedded copy never has a window: the app that runs it draws the player (instance.js).
+let hidden = instance.embedded || process.argv.includes("--hidden") || (settings.keepHidden() && !process.argv.includes("--show"));
 // The window is held back until the player has drawn itself, so "not visible"
 // on the way up is not the same as hidden.
 let drawn = false;
@@ -157,6 +173,7 @@ function showFromTray() {
 }
 
 function updateTray() {
+  if (instance.embedded) return; // the app that embeds it has its own way in
   // Nowhere to put it: Electron's Tray succeeds anyway and draws nothing, so
   // asking first is the only way not to promise an icon that never appears.
   //
@@ -208,7 +225,7 @@ function announceWindow() {
 }
 
 function setHidden(next) {
-  const want = Boolean(next);
+  const want = instance.embedded || Boolean(next); // an embedded copy stays hidden, whoever asks
   if (hidden !== want) {
     hidden = want;
     // Before the player has drawn, this only decides what happens when it has.
@@ -263,8 +280,8 @@ function createWindow() {
     // And only now is there a player to hand this launch's files to.
     playLaunch();
     // Asked once, with the player on screen behind the question rather than
-    // an empty desktop.
-    desktop.integrate();
+    // an empty desktop. Never for an embedded copy: it isn't an app of its own.
+    if (!instance.embedded) desktop.integrate();
   });
   win.webContents.on("console-message", (_event, _level, message) => {
     console.log("[renderer]", message);
@@ -283,7 +300,7 @@ ipcMain.handle("open-audio-files", async () => {
     filters: [
       // Everything archamp can play, and nothing else — the .lrc beside every
       // track is not a file to open.
-      { name: "Audio", extensions: ["mp3", "flac", "ogg", "oga", "opus", "wav", "m4a", "aac", "aif", "aiff"] },
+      { name: "Audio", extensions: AUDIO_EXTENSIONS.map((ext) => ext.slice(1)) },
       { name: "All files", extensions: ["*"] },
     ],
   });
@@ -736,10 +753,11 @@ app.on("second-instance", async (_event, argv) => {
 });
 
 app.whenReady().then(async () => {
+  installAlac(); // before the window loads anything: every file:// load goes through it
   // Before the window exists, because a window rule applies when a window is
   // mapped and not retroactively. It costs a few milliseconds of a launch that
   // takes about a second and a half, and does nothing off Hyprland.
-  await hyprland.floatWindow();
+  if (!instance.embedded) await hyprland.floatWindow(); // an embedded copy never maps a window
   watchTheme((next) => {
     theme = next;
     sendTheme();

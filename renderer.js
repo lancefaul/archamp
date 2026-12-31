@@ -3,6 +3,7 @@ const { pathToFileURL, fileURLToPath } = require("url");
 const path = require("path");
 const fs = require("fs/promises");
 const { watchAudioOutput } = require("./audio-output");
+const { holdPauses } = require("./play-guard");
 const webampModule = require("webamp");
 const Webamp = webampModule.default || webampModule;
 
@@ -49,12 +50,8 @@ function playlistM3u(webamp) {
   return `${lines.join("\n")}\n`;
 }
 
-// What archamp plays, which is what a file dialog should be offering first.
-// Only an offer: a file chosen under "All files" is a deliberate choice, and
-// Chromium plays more than this list — .m4b and .mp4 among them. The same
-// list main.js filters its own dialogs by and the folder walk uses
-// (AUDIO_EXTENSIONS in mpris.js).
-const AUDIO_EXTENSIONS = [".mp3", ".flac", ".ogg", ".oga", ".opus", ".wav", ".m4a", ".aac", ".aif", ".aiff"];
+// What archamp plays, which is what a file dialog should be offering first (audio-types.js).
+const { AUDIO_EXTENSIONS } = require("./audio-types");
 // webamp opens the playlist's "Add file" with a bare <input type="file"> and
 // no accept, so the dialog offers every file on disk — including the .lrc
 // sitting beside every track. The input is never in the document, so there is
@@ -2188,6 +2185,17 @@ function stopWhenNothingToSkipTo(store) {
     action.type === "IS_STOPPED" ? store.dispatch({ type: "STOP" }) : next(action);
 }
 
+// Skipping while a track is starting plays the next one. webamp goes by its
+// status, which is still Stopped then, so it would only ready the track and
+// leave the player silent. Dispatched anew, as above: webamp's own middleware
+// has already seen this action by the time it gets here.
+function playWhenSkippingAStart(getWebamp) {
+  return (store) => (next) => (action) =>
+    action.type === "BUFFER_TRACK" && isAudioGoing(getWebamp())
+      ? store.dispatch({ type: "PLAY_TRACK", id: action.id })
+      : next(action);
+}
+
 // Something webamp keeps on its media object: the <audio> element it plays
 // through, or the AudioContext it routes it into. Looked for rather than
 // reached for, since it is webamp's business where it keeps them.
@@ -2209,6 +2217,10 @@ function findInWebampMedia(webamp, type) {
   };
   return search(webamp?.media, 0);
 }
+
+// Playing or about to: a track that was picked leaves webamp's status as it
+// was until it has started, but the element already knows.
+const isAudioGoing = (webamp) => findInWebampMedia(webamp, HTMLAudioElement)?.paused === false;
 
 // Brings the sound back by itself when the outputs it was playing to go away
 // and come back, or the audio server restarts (see audio-output.js).
@@ -2245,13 +2257,18 @@ function createMprisBridge() {
   // webamp.media._source._audio today.
   const audioElement = () => findInWebampMedia(webamp, HTMLAudioElement);
   const status = () => webamp.getMediaStatus();
+  const playing = () => status() === "PLAYING" || isAudioGoing(webamp);
   const commands = {
     play: () => {
       if (status() !== "PLAYING" && webamp.getPlaylistTracks().length > 0) webamp.play();
     },
+    // Dispatched rather than webamp.pause(), which toggles on the status and
+    // would play a track that is still starting.
     pause: () => {
-      if (status() === "PLAYING") webamp.pause();
+      if (playing()) webamp.store.dispatch({ type: "PAUSE" });
     },
+    // Goes by the status shown, not by playing(): on a slow start still shown as
+    // paused, a press means play.
     playPause: () => (status() === "PLAYING" ? commands.pause() : commands.play()),
     stop: () => webamp.stop(),
     next: () => {
@@ -2592,7 +2609,7 @@ if (!Webamp.browserIsSupported()) {
         return null;
       },
       // A private webamp option, but the only way to observe skin changes and seeks.
-      __customMiddlewares: [skinTracker.middleware, stopWhenNothingToSkipTo, mpris.middleware],
+      __customMiddlewares: [skinTracker.middleware, stopWhenNothingToSkipTo, playWhenSkippingAStart(() => webamp), mpris.middleware],
     });
 
     webamp.onClose(() => {
@@ -2651,6 +2668,8 @@ if (!Webamp.browserIsSupported()) {
     if (!(await ipcRenderer.invoke("startup-files"))) await restoreSession(webamp);
     watchSession(webamp);
     keepSoundOnAnOutput(webamp);
+    const audio = findInWebampMedia(webamp, HTMLAudioElement);
+    if (audio != null) holdPauses(audio);
     skinTracker.announce();
     mpris.connect(webamp);
     await webamp.renderWhenReady(document.getElementById("app"));

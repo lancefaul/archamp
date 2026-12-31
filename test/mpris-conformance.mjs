@@ -81,6 +81,16 @@ const set = (iface, property, signature, ...value) =>
 const call = (iface, member, signature = "", ...args) =>
   busctl("call", bus, OBJECT, iface, member, ...(signature ? [signature, ...args.map(String)] : []));
 
+// Waits for a property to be what it was set to. Reading it once it is merely
+// something takes the old value for the answer: a speed of 1 is truthy too.
+const becomes = (what, iface, property, want) =>
+  waitFor(what, async () => {
+    const now = await get(iface, property);
+    if (now === want) return true;
+    // So a timeout says what it was instead of just "false".
+    throw new Error(`still ${JSON.stringify(now)}, not ${JSON.stringify(want)}`);
+  });
+
 const trackIds = () => get(TRACKLIST, "Tracks");
 // Collects the player's signals while `while` runs, so a test can say what
 // archamp announced as well as what it ended up at.
@@ -103,6 +113,14 @@ async function titlesInOrder() {
   const metadata = await busctl("call", bus, OBJECT, TRACKLIST, "GetTracksMetadata", "ao", String(ids.length), ...ids);
   return metadata.data[0].map((entry) => entry["xesam:title"]?.data);
 }
+// The whole list: a track is in it before its tags are read, and goes by its
+// file name until then.
+const titlesBecome = (what, want) =>
+  waitFor(what, async () => {
+    const now = await titlesInOrder();
+    if (now.length === want.length && want.every((title, i) => now[i] === title)) return true;
+    throw new Error(`still ${JSON.stringify(now)}, not ${JSON.stringify(want)}`);
+  });
 const currentTrackId = async () => (await get(PLAYER, "Metadata"))["mpris:trackid"].data;
 const currentTitle = async () => (await get(PLAYER, "Metadata"))["xesam:title"]?.data;
 
@@ -142,7 +160,7 @@ async function launch(extra = []) {
   // running, and this test's must not be confused with it.
   const taken = new Set(await archampNames());
 
-  app = spawn(path.join(appDir, "node_modules", ".bin", "electron"), [appDir, `--user-data-dir=${profile}`, ...extra], {
+  app = spawn(path.join(appDir, "node_modules", ".bin", "electron"), [appDir, `--user-data-dir=${profile}`, "--mute-audio", ...extra], {
     cwd: appDir,
     env: { ...process.env, XDG_STATE_HOME: stateHome },
     stdio: ["ignore", "pipe", "pipe"],
@@ -173,7 +191,7 @@ async function launch(extra = []) {
 // A second launch, which the single-instance lock hands to the copy already
 // running — what the launcher does, and what the plugin does with files.
 async function second(args) {
-  const other = spawn(path.join(appDir, "node_modules", ".bin", "electron"), [appDir, `--user-data-dir=${profile}`, ...args], {
+  const other = spawn(path.join(appDir, "node_modules", ".bin", "electron"), [appDir, `--user-data-dir=${profile}`, "--mute-audio", ...args], {
     cwd: appDir,
     env: { ...process.env, XDG_STATE_HOME: stateHome },
     stdio: "ignore",
@@ -219,9 +237,8 @@ test("an empty player offers nothing to play", async () => {
 test("OpenUri on a folder plays its tracks in order", async () => {
   await call(PLAYER, "OpenUri", "s", pathToFileURL(music).href);
   await waitFor("the folder to load", async () => (await trackIds()).length === TRACKS.length);
-  await waitFor("the tags", async () => (await titlesInOrder())[0] === TRACKS[0].title);
-  assert.deepEqual(await titlesInOrder(), TRACKS.map((t) => t.title));
-  assert.equal(await waitFor("playback", async () => await get(PLAYER, "PlaybackStatus")), "Playing");
+  await titlesBecome("the tags", TRACKS.map((t) => t.title));
+  await becomes("playback", PLAYER, "PlaybackStatus", "Playing");
   assert.equal(await currentTitle(), "Alpha");
 });
 
@@ -253,29 +270,29 @@ test("position advances, and seeking lands where it was asked to", async () => {
 
 test("play, pause and stop do what they say", async () => {
   await call(PLAYER, "Pause");
-  assert.equal(await waitFor("pause", async () => await get(PLAYER, "PlaybackStatus")), "Paused");
+  await becomes("pause", PLAYER, "PlaybackStatus", "Paused");
   const still = await get(PLAYER, "Position");
   await sleep(800);
   assert.equal(await get(PLAYER, "Position"), still, "a paused position doesn't move");
 
   await call(PLAYER, "PlayPause");
-  assert.equal(await waitFor("play", async () => (await get(PLAYER, "PlaybackStatus")) === "Playing" || false), true);
+  await becomes("play", PLAYER, "PlaybackStatus", "Playing");
   await call(PLAYER, "Stop");
-  assert.equal(await waitFor("stop", async () => (await get(PLAYER, "PlaybackStatus")) === "Stopped" || false), true);
+  await becomes("stop", PLAYER, "PlaybackStatus", "Stopped");
   await call(PLAYER, "Play");
-  assert.equal(await waitFor("play again", async () => (await get(PLAYER, "PlaybackStatus")) === "Playing" || false), true);
+  await becomes("play again", PLAYER, "PlaybackStatus", "Playing");
 });
 
 test("shuffle and repeat are settable", async () => {
   await set(PLAYER, "Shuffle", "b", true);
-  assert.equal(await waitFor("shuffle on", async () => (await get(PLAYER, "Shuffle")) === true || false), true);
+  await becomes("shuffle on", PLAYER, "Shuffle", true);
   await set(PLAYER, "Shuffle", "b", false);
-  assert.equal(await waitFor("shuffle off", async () => (await get(PLAYER, "Shuffle")) === false || true), true);
+  await becomes("shuffle off", PLAYER, "Shuffle", false);
 
   await set(PLAYER, "LoopStatus", "s", "Playlist");
-  assert.equal(await waitFor("repeat on", async () => await get(PLAYER, "LoopStatus")), "Playlist");
+  await becomes("repeat on", PLAYER, "LoopStatus", "Playlist");
   await set(PLAYER, "LoopStatus", "s", "None");
-  assert.equal(await waitFor("repeat off", async () => (await get(PLAYER, "LoopStatus")) === "None" && "None"), "None");
+  await becomes("repeat off", PLAYER, "LoopStatus", "None");
 });
 
 test("a volume change is announced, not just made", async () => {
@@ -314,24 +331,22 @@ test("the track list can be jumped around, added to and trimmed", async () => {
 
   await call(TRACKLIST, "AddTrack", "sob", pathToFileURL(path.join(music, TRACKS[0].file)).href, ids[0], "false");
   await waitFor("the added track", async () => (await trackIds()).length === TRACKS.length + 1);
-  assert.deepEqual(await titlesInOrder(), ["Alpha", "Alpha", "Beta", "Gamma"]);
+  await titlesBecome("the titles", ["Alpha", "Alpha", "Beta", "Gamma"]);
 
   const added = (await trackIds())[1];
   await call(TRACKLIST, "RemoveTrack", "o", added);
   await waitFor("the removed track", async () => (await trackIds()).length === TRACKS.length);
-  assert.deepEqual(await titlesInOrder(), TRACKS.map((t) => t.title));
+  await titlesBecome("the titles", TRACKS.map((t) => t.title));
 });
 
 test("archamp's own MoveTrack reorders the list", async () => {
   assert.equal(await get(ARCHAMP_TRACKLIST, "CanMoveTracks"), true);
   const ids = await trackIds();
   await call(ARCHAMP_TRACKLIST, "MoveTrack", "oo", ids[2], NO_TRACK);
-  await waitFor("the move", async () => (await titlesInOrder())[0] === "Gamma");
-  assert.deepEqual(await titlesInOrder(), ["Gamma", "Alpha", "Beta"]);
+  await titlesBecome("the move", ["Gamma", "Alpha", "Beta"]);
 
   await call(ARCHAMP_TRACKLIST, "MoveTrack", "oo", ids[2], ids[1]);
-  await waitFor("the move back", async () => (await titlesInOrder())[2] === "Gamma");
-  assert.deepEqual(await titlesInOrder(), TRACKS.map((t) => t.title));
+  await titlesBecome("the move back", TRACKS.map((t) => t.title));
 });
 
 test("OpenUri on one file replaces the list", async () => {
@@ -346,8 +361,7 @@ test("OpenUri on an M3U plays what it lists", async () => {
   await call(PLAYER, "OpenUri", "s", pathToFileURL(playlist).href);
   await waitFor("the playlist", async () => (await trackIds()).length === 2);
   // Tags arrive a moment after the tracks themselves, file names until then.
-  await waitFor("the tags", async () => (await titlesInOrder())[0] === "Gamma");
-  assert.deepEqual(await titlesInOrder(), ["Gamma", "Alpha"]);
+  await titlesBecome("the tags", ["Gamma", "Alpha"]);
 });
 
 test("a line an M3U should not contain costs only that line", async () => {
@@ -371,8 +385,7 @@ test("a line an M3U should not contain costs only that line", async () => {
   // Three entries: the two real tracks, and the path that does not exist —
   // only the extension is checked, and a playlist outlives its files.
   await waitFor("the playable lines", async () => (await trackIds()).length === 3);
-  await waitFor("the tags", async () => (await titlesInOrder())[0] === TRACKS[0].title);
-  assert.deepEqual(await titlesInOrder(), [TRACKS[0].title, TRACKS[1].title, "file.mp3"]);
+  await titlesBecome("the tags", [TRACKS[0].title, TRACKS[1].title, "file.mp3"]);
   await unlink(playlist);
   // A playlist with a track that cannot play is no state to leave behind.
   await call(PLAYER, "OpenUri", "s", pathToFileURL(music).href);
@@ -392,23 +405,17 @@ test("playback speed can be changed", async () => {
   assert.ok((await get(PLAYER, "MinimumRate")) > 0, "a minimum rate of zero would be a stopped player");
   assert.ok((await get(PLAYER, "MinimumRate")) < 1);
   await set(PLAYER, "Rate", "d", 1.5);
-  assert.equal(await waitFor("the rate", async () => await get(PLAYER, "Rate")), 1.5);
+  await becomes("the rate", PLAYER, "Rate", 1.5);
   // Out of range is clamped rather than refused.
   await set(PLAYER, "Rate", "d", 99);
-  assert.equal(
-    await waitFor("the rate clamped", async () => {
-      const rate = await get(PLAYER, "Rate");
-      return rate === 1.5 ? null : rate;
-    }),
-    await get(PLAYER, "MaximumRate"),
-  );
+  await becomes("the rate clamped", PLAYER, "Rate", await get(PLAYER, "MaximumRate"));
   await set(PLAYER, "Rate", "d", 1);
-  assert.equal(await waitFor("back to normal speed", async () => (await get(PLAYER, "Rate")) === 1 && 1), 1);
+  await becomes("back to normal speed", PLAYER, "Rate", 1);
 });
 
 test("one track can repeat on its own", async () => {
   await set(PLAYER, "LoopStatus", "s", "Track");
-  assert.equal(await waitFor("repeat one", async () => await get(PLAYER, "LoopStatus")), "Track");
+  await becomes("repeat one", PLAYER, "LoopStatus", "Track");
   await set(PLAYER, "LoopStatus", "s", "None");
 });
 
@@ -482,6 +489,10 @@ async function hyprctl(...args) {
 // Without one these tests skip themselves rather than pretend to have proved
 // something; with one, a missing window means something.
 async function underHyprland() {
+  // The app only counts itself under Hyprland with this set (hyprland.js), and
+  // test:headless unsets it; a hyprctl that finds an instance anyway must not
+  // send these tests after a window that is on another display.
+  if (!process.env.HYPRLAND_INSTANCE_SIGNATURE) return false;
   try {
     await hyprctl("clients");
     return true;
@@ -519,8 +530,8 @@ async function noWindowFor(ms) {
   return true;
 }
 
-test("Raise pulls the window back to the front", async () => {
-  if (!(await underHyprland())) return;
+test("Raise pulls the window back to the front", async (t) => {
+  if (!(await underHyprland())) return t.skip("no Hyprland to ask about the window");
   const window = await waitForWindow();
 
   const monitor = (await hyprctl("monitors")).find((one) => one.focused);
@@ -583,8 +594,7 @@ test("activating a playlist plays it, and it names what is playing", async () =>
   await call(PLAYLISTS, "ActivatePlaylist", "o", id);
   await waitFor("the playlist to load", async () => (await trackIds()).length === 2);
   // Tags are read in the background, so the titles arrive just after the tracks.
-  await waitFor("the tags", async () => (await titlesInOrder())[0] === TRACKS[0].title);
-  assert.deepEqual(await titlesInOrder(), [TRACKS[0].title, TRACKS[1].title]);
+  await titlesBecome("the tags", [TRACKS[0].title, TRACKS[1].title]);
   assert.deepEqual(await waitFor("the name", activePlaylist), { id, name });
 });
 
@@ -672,16 +682,57 @@ test("the equalizer comes back as it was left", async () => {
   assert.equal(await get(EQUALIZER, "Enabled"), false, "came back switched on");
   // And the bands it was left with, so switching it on restores the setting
   // rather than a flat one.
-  const back = await waitFor("the bands", async () => {
-    const now = await bands();
-    return now.some((db) => Math.abs(db) > 0.5) ? now : false;
-  });
-  techno.forEach((db, i) => assert.ok(near(back[i], db, 0.5), `band ${i}: was ${db}, came back ${back[i]}`));
-  assert.equal(await get(EQUALIZER, "Preset"), "Techno");
+  await bandsBecome("the bands", techno, 0.5);
+  await becomes("Techno back", EQUALIZER, "Preset", "Techno");
 
   await set(EQUALIZER, "Enabled", "b", true);
   await call(EQUALIZER, "Reset");
   await set(PLAYER, "Volume", "d", 0);
+});
+
+// A pause that lands while the next track is still starting: webamp used to say
+// Playing again a moment later, over a silent player, about one time in five.
+test("a pause right after a track change holds", async () => {
+  await call(PLAYER, "OpenUri", "s", pathToFileURL(music).href);
+  await waitFor("the folder to load", async () => (await trackIds()).length === TRACKS.length);
+  for (let round = 0; round < 10; round++) {
+    await call(PLAYER, "Play");
+    await waitFor("playback", async () => (await get(PLAYER, "PlaybackStatus")) === "Playing");
+    await call(PLAYER, round % 2 ? "Previous" : "Next");
+    await sleep((round % 5) * 4);
+    await call(PLAYER, "Pause");
+    await sleep(300);
+    assert.equal(await get(PLAYER, "PlaybackStatus"), "Paused", `round ${round}`);
+  }
+});
+
+// Skipping while paused starts the next track, and webamp's status is still
+// Paused until it has: a pause in between was taken for one with nothing to do.
+test("a pause right after skipping from paused holds", async () => {
+  await call(PLAYER, "OpenUri", "s", pathToFileURL(music).href);
+  await waitFor("the folder to load", async () => (await trackIds()).length === TRACKS.length);
+  await waitFor("playback", async () => (await get(PLAYER, "PlaybackStatus")) === "Playing");
+  await call(PLAYER, "Pause");
+  await waitFor("the pause", async () => (await get(PLAYER, "PlaybackStatus")) === "Paused");
+  for (let round = 0; round < 10; round++) {
+    await call(PLAYER, round % 2 ? "Previous" : "Next");
+    await call(PLAYER, "Pause");
+    await sleep(300);
+    assert.equal(await get(PLAYER, "PlaybackStatus"), "Paused", `round ${round}`);
+  }
+});
+
+// The same moment from stopped: webamp readied the next track instead of playing
+// it, and said Playing over the silence.
+test("skipping while the first track starts plays the next", async () => {
+  for (let round = 0; round < 5; round++) {
+    await call(PLAYER, "Stop");
+    await waitFor("the stop", async () => (await get(PLAYER, "PlaybackStatus")) === "Stopped");
+    await call(PLAYER, "OpenUri", "s", pathToFileURL(music).href);
+    await call(PLAYER, "Next");
+    await sleep(500);
+    assert.equal(await get(PLAYER, "PlaybackStatus"), "Playing", `round ${round}`);
+  }
 });
 
 test("a restart comes back where it left off, paused", async () => {
@@ -712,8 +763,8 @@ test("a restart comes back where it left off, paused", async () => {
   // Not Stopped: the track is loaded where it was and one press carries on,
   // which is a paused player. Reporting Stopped would have clients show no
   // position for a player that has one.
-  assert.equal(await waitFor("the status", async () => await get(PLAYER, "PlaybackStatus")), "Paused");
-  assert.equal(await currentTitle(), TRACKS[1].title);
+  await becomes("the status", PLAYER, "PlaybackStatus", "Paused");
+  await waitFor("its title", async () => (await currentTitle()) === TRACKS[1].title);
   const position = await get(PLAYER, "Position");
   assert.ok(position >= 2_500_000 && position <= 4_000_000, `came back at ${position}`);
   // The playlist it was playing is still named, with nothing remembered about
@@ -790,6 +841,14 @@ test("tags arriving change a track, not the list", async () => {
 
 const bands = () => get(EQUALIZER, "Bands");
 const near = (value, want, slack = 0.3) => Math.abs(value - want) <= slack;
+// Every one of them, not just the first: archamp sets one band after another,
+// and each is on the bus as soon as it is set.
+const bandsBecome = (what, want, slack) =>
+  waitFor(what, async () => {
+    const now = await bands();
+    if (now.length === want.length && want.every((db, i) => near(now[i], db, slack))) return true;
+    throw new Error(`still ${JSON.stringify(now)}, not ${JSON.stringify(want)}`);
+  });
 
 test("the equalizer describes itself in decibels", async () => {
   assert.equal(await get(EQUALIZER, "MinimumGain"), -12);
@@ -807,16 +866,11 @@ test("a band can be set and comes back as it was set", async () => {
 
   const wanted = [6, -6, 3, 0, 0, 0, 0, 0, 0, 12];
   await busctl("set-property", bus, OBJECT, EQUALIZER, "Bands", "ad", String(wanted.length), ...wanted.map(String));
-  const got = await waitFor("the bands", async () => {
-    const now = await bands();
-    return near(now[0], 6) ? now : false;
-  });
-  // Every one of them, not just the first.
-  wanted.forEach((db, i) => assert.ok(near(got[i], db), `band ${i}: wanted ${db}, got ${got[i]}`));
+  await bandsBecome("the bands", wanted);
 
   // Out of range is clamped rather than refused, as Rate is.
   await busctl("set-property", bus, OBJECT, EQUALIZER, "Preamp", "d", "99");
-  assert.ok(near(await waitFor("the preamp", async () => await get(EQUALIZER, "Preamp")), 12));
+  await waitFor("the preamp", async () => near(await get(EQUALIZER, "Preamp"), 12));
 });
 
 test("setting the bands to a preset's shape names that preset", async () => {
@@ -857,18 +911,16 @@ test("an equalizer file can be written and read back", async () => {
   const techno = await waitFor("Techno", async () => ((await get(EQUALIZER, "Preset")) === "Techno" ? await bands() : false));
 
   await call(EQUALIZER, "SavePreset", "s", file);
-  await waitFor("the file", async () => (await stat(file).catch(() => null)) != null);
+  // The file exists before its bytes are in it: wait for them, not for the name (a 0-byte read
+  // failed three of four runs on 2026-11-13).
+  await waitFor("the file", async () => ((await stat(file).catch(() => null))?.size ?? 0) > 0);
   // Winamp's own EQ library format, which is a fixed 299 bytes for one entry.
   assert.equal((await stat(file)).size, 299);
 
   await call(EQUALIZER, "Reset");
   await waitFor("the reset", async () => (await bands()).every((db) => near(db, 0)));
   await call(EQUALIZER, "LoadPreset", "s", file);
-  const back = await waitFor("the file to load", async () => {
-    const now = await bands();
-    return now.some((db) => !near(db, 0)) ? now : false;
-  });
-  techno.forEach((db, i) => assert.ok(near(back[i], db, 0.5), `band ${i}: saved ${db}, read back ${back[i]}`));
+  await bandsBecome("the file to load", techno, 0.5);
   // A loaded file joins the presets under its own name.
   assert.ok((await get(EQUALIZER, "Presets")).includes("test"));
   await unlink(file);
@@ -888,10 +940,10 @@ test("an equalizer file can be written and read back", async () => {
 // window is really gone is the compositor's to answer, so these ask Hyprland
 // the way the Raise test does, and skip themselves where there is none.
 
-test("the window can be hidden, and Raise brings it back", async () => {
+test("the window can be hidden, and Raise brings it back", async (t) => {
   assert.equal(await get(WINDOW, "Hidden"), false);
   assert.equal(await get(WINDOW, "KeepHidden"), false);
-  if (!(await underHyprland())) return;
+  if (!(await underHyprland())) return t.skip("no Hyprland to ask about the window");
   await waitForWindow();
 
   const output = await signalsDuring(() => set(WINDOW, "Hidden", "b", true));
@@ -912,8 +964,8 @@ test("the window can be hidden, and Raise brings it back", async () => {
   assert.equal(await get(WINDOW, "KeepHidden"), false);
 });
 
-test("keep hidden is remembered, and --show is the way back", async () => {
-  if (!(await underHyprland())) return;
+test("keep hidden is remembered, and --show is the way back", async (t) => {
+  if (!(await underHyprland())) return t.skip("no Hyprland to ask about the window");
   await waitForWindow();
   await set(WINDOW, "KeepHidden", "b", true);
   // Turning it on takes the window away now, not only next time.
@@ -963,7 +1015,7 @@ async function trayItemOfTest() {
   }
 }
 
-test("the tray is a way back, and only when asked for", async () => {
+test("the tray is a way back, and only when asked for", async (t) => {
   let hosted = true;
   try {
     await trayItems();
@@ -971,7 +1023,7 @@ test("the tray is a way back, and only when asked for", async () => {
     hosted = false;
   }
   // Not a failure: nothing here is hosting a tray.
-  if (!hosted) return;
+  if (!hosted) return t.skip("no tray to ask about the icon");
 
   assert.equal(await trayItemOfTest(), null, "an icon before it was asked for");
   await set(WINDOW, "Tray", "b", true);
@@ -980,8 +1032,8 @@ test("the tray is a way back, and only when asked for", async () => {
   assert.equal(await waitFor("it to go", async () => (await trayItemOfTest()) === null), true);
 });
 
-test("starting archamp again is how a hidden window comes back", async () => {
-  if (!(await underHyprland())) return;
+test("starting archamp again is how a hidden window comes back", async (t) => {
+  if (!(await underHyprland())) return t.skip("no Hyprland to ask about the window");
   await waitForWindow();
   await set(WINDOW, "Hidden", "b", true);
   assert.equal(await waitFor("the window to go", async () => (await testWindow()) === null), true);

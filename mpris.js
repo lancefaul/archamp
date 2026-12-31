@@ -12,7 +12,8 @@ const { pathToFileURL, fileURLToPath } = require("url");
 const dbus = require("dbus-native");
 
 const { Variant } = dbus;
-const BUS_NAME = "org.mpris.MediaPlayer2.archamp";
+const instance = require("./instance");
+const BUS_NAME = instance.busName; // archamp's own, or an embedded copy's beside it (instance.js)
 const OBJECT_PATH = "/org/mpris/MediaPlayer2";
 const PLAYER_IFACE = "org.mpris.MediaPlayer2.Player";
 const TRACKLIST_IFACE = "org.mpris.MediaPlayer2.TrackList";
@@ -26,7 +27,7 @@ const PRIMARY_OWNER = 1;
 
 // What OpenUri accepts: a file, a folder (its audio files, subfolders included) or
 // an M3U playlist of files.
-const AUDIO_EXTENSIONS = new Set([".mp3", ".flac", ".ogg", ".oga", ".opus", ".wav", ".m4a", ".aac", ".aif", ".aiff"]);
+const AUDIO_EXTENSIONS = new Set(require("./audio-types").AUDIO_EXTENSIONS);
 const PLAYLIST_EXTENSIONS = new Set([".m3u", ".m3u8"]);
 const MAX_OPENED_TRACKS = 1000;
 // Saved playlists are the M3U files in `Playlists` inside the music folder —
@@ -650,13 +651,14 @@ function startMpris(getPlayer, window) {
 
   const root = {
     CanQuit: true,
-    CanRaise: true,
+    // An embedded copy has no window to raise: the app that embeds it is the player (instance.js).
+    CanRaise: !instance.embedded,
     HasTrackList: true,
-    Identity: "archamp",
+    Identity: instance.identity,
     // The basename of archamp's desktop entry, which is how a client knows
     // which installed app it is talking to — the plugin shows the player's
     // own icon and name by it (see desktop.js for who writes the file).
-    DesktopEntry: "archamp",
+    DesktopEntry: instance.embedder ?? "archamp",
     SupportedUriSchemes: ["file"],
     SupportedMimeTypes: ["audio/mpeg", "audio/flac", "audio/ogg", "audio/opus", "audio/wav", "audio/mp4", "audio/aac", "audio/x-mpegurl"],
     // Raise is how the plugin's "open the player" affordance reaches us. On
@@ -666,6 +668,7 @@ function startMpris(getPlayer, window) {
     // pulled forward, focused and its workspace switched to. A compositor that
     // refuses the token still shows the window, which is all MPRIS promises.
     Raise() {
+      if (instance.embedded) return null; // nothing to show (CanRaise is false)
       // A hidden player has to come back for this: the spec says Raise shows
       // the player, and it is the plugin's "open archamp". The remembered
       // setting is left alone, so it is hidden again next time.
@@ -878,7 +881,9 @@ function startMpris(getPlayer, window) {
     bus.exportInterface(tracklist, OBJECT_PATH, TRACKLIST_INTERFACE);
     bus.exportInterface(archampTracklist, OBJECT_PATH, ARCHAMP_TRACKLIST_INTERFACE);
     bus.exportInterface(playlists, OBJECT_PATH, PLAYLISTS_INTERFACE);
-    bus.exportInterface(archampWindow, OBJECT_PATH, ARCHAMP_WINDOW_INTERFACE);
+    // An embedded copy has no window, so no window switches: a client offering "keep hidden" for it would
+    // control nothing, and could take the switch from your own archamp (instance.js).
+    if (!instance.embedded) bus.exportInterface(archampWindow, OBJECT_PATH, ARCHAMP_WINDOW_INTERFACE);
     bus.exportInterface(equalizer, OBJECT_PATH, ARCHAMP_EQ_INTERFACE);
   } catch (error) {
     console.error(`[mpris] no session bus, media keys won't reach archamp: ${error.message}`);

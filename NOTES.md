@@ -13,13 +13,12 @@ node node_modules/electron/install.js   # see below
 npm start
 ```
 
-**npm 12 and newer skip dependency install scripts**, so `npm install` finishes
-without error but never downloads Electron's binary, and `npm start` then fails.
-Either run `node node_modules/electron/install.js` after installing (as above),
-or allow it once and for all with `npm approve-scripts electron`, which records
-an `allowScripts` entry in `package.json` (not done yet).
+**Electron 44 has no install script**: `npm install` never downloads its binary,
+and the `allowScripts` entry in `package.json` changes nothing for it (it only keeps
+the list current). Run `node node_modules/electron/install.js` after installing (as
+above), in every checkout that runs it.
 
-Versions: Electron 44.3.0 (bundles Node 24.20), webamp 2.3.1, dbus-native 0.15.2
+Versions: Electron 44.13.3 (bundles Node 24.24), webamp 2.3.1, dbus-native 0.15.2
 (needs Node 22.12 or newer, which Electron's bundled Node covers). MPRIS needs a
 D-Bus session bus; without one archamp still runs, just without media keys.
 
@@ -261,6 +260,28 @@ Copy that folder to carry them over. The playlist isn't saved anywhere yet.
   `test/audio-output.test.mjs`. It leans on webamp's private AudioContext,
   found the way the audio element is.
 
+### Embedded copies (`--instance=<name>`, 1.2.0)
+
+Another app can run its own archamp, hidden, and draw the player itself. It depends on
+`@lancefaul/archamp` (GitHub Packages; `NODE_AUTH_TOKEN=$(gh auth token) npm publish`) and starts it with
+`--instance=<name>`. `instance.js` reads it (lowercase letters and digits, from a letter; anything else
+stops archamp rather than run it as your own) and, for that copy:
+
+- its settings folder is `~/.config/archamp-<name>`, which also gives it its own single-instance lock
+  (Electron keys the lock on that folder), so it runs beside the archamp you run yourself;
+- its MPRIS name is `org.mpris.MediaPlayer2.archamp.<name>`, the suffix form the spec allows, and it
+  calls itself by the embedding app (`--embedder=<desktop entry>`, default the instance name), with
+  `CanRaise` false and no `org.archamp.Window` (OMedia Controls offers "keep hidden" to whoever answers
+  it first, and would have offered it for a copy with no window);
+- it never shows a window, and has no tray icon, launcher prompt or Hyprland rules;
+  `--remove-desktop-integration` does nothing for it.
+
+Checked 2026-10-31 beside a running archamp: both on the bus, the embedded one played, paused and
+sought over MPRIS at volume 0, quit over MPRIS, and the other kept its state. With the scoped package
+name, `productName` keeps the settings folder `archamp` and `build.executableName` keeps the binary
+`archamp` (electron-builder names it after `name` otherwise). 1.2.0 was published to the package
+registry before any public release of it: the next public release is 1.2.0 from the `v1.2.0` tag, or later.
+
 ## Decisions you made
 
 - Build everything in-house; don't borrow code from similar projects such as
@@ -286,7 +307,11 @@ Copy that folder to carry them over. The playlist isn't saved anywhere yet.
 - Moving the window depends on the compositor honouring drag regions (an
   xdg-toplevel move). KWin does; Hyprland should.
 - archamp's Wayland app ID is `archamp` (KWin reports it as the window class and
-  desktop file).
+  desktop file). `package.json` sets `desktopName: "archamp.desktop"` (2026-12-18), which Electron
+  turns into that same app ID (it drops `.desktop`); electron-builder warns on every build without it.
+  `linux.syncDesktopName` is left out: it only renames the `.desktop` file, already `archamp.desktop`
+  from `executableName`. Changing `desktopName` changes the class Hyprland's rule (`hyprland.js`),
+  the launcher's `StartupWMClass` (`desktop.js`) and the build's desktop entry all expect.
 - A saved size counts screen pixels, so on a display with a different scale it
   keeps its physical size. Ctrl+0 returns to that display's default.
 
@@ -373,14 +398,31 @@ Copy that folder to carry them over. The playlist isn't saved anywhere yet.
 
 ```bash
 npm test
+npm run test:headless   # the same suite on an invisible X display and a bus of its own (needs xorg-server-xvfb)
 ```
+
+`npm test` opens archamp's window again and again, and the Raise test switches you to an empty
+workspace and back, so nothing else can be done while it runs. `test:headless` runs it under
+`xvfb-run` with Wayland and Hyprland unset: no window appears, and the tests that ask Hyprland
+about the window (Raise, hiding it, the ways back from hidden) report themselves skipped, as they do
+to anywhere without Hyprland. It also gets a session bus of its own (`dbus-run-session`, #17), so nothing
+on the desktop can pause its player and it can't pause yours; no tray is hosted there, so the tray test
+skips itself too. That bus starts no services (`test/session-bus.conf`) and is inside `xvfb-run`: a plain
+`dbus-run-session` started second portals, gvfs and a keyring on the real display, in the desktop's own
+runtime folder (2026-12-31).
+Run plain `npm test` when the window or tray tests matter and the desk can be left.
+Use the script, not a hand-typed `xvfb-run`: with `ELECTRON_OZONE_PLATFORM_HINT=wayland` (and
+`OZONE_PLATFORM`) still set, Electron insists on Wayland, finds none and exits 1, so every MPRIS test
+fails at launch (2026-12-18). Child output a test compares is written with `process.stdout.write(String(…))`,
+not `console.log`: a terminal with `FORCE_COLOR` set colours a logged `false`.
 
 `test/mpris-conformance.mjs` checks what archamp promises over MPRIS by
 driving a real archamp: it generates three tagged tracks with ffmpeg, starts
-the app on a throwaway profile (`--user-data-dir`) with its volume at zero,
-and asks for everything over `busctl`. It needs a desktop session, so it is
+the app on a throwaway profile (`--user-data-dir`), muted (`--mute-audio`) and with its volume
+at zero, and asks for everything over `busctl`. It needs a desktop session, so it is
 not a CI suite. Set `ARCHAMP_TEST_LOG=/tmp/app.log` to keep the app's own
-output from a run. Checks marked `todo` are promises the OMedia Controls plan
+output from a run. The mute matters: the volume is only zeroed once the app answers on the bus,
+and the fixtures are sine tones. Checks marked `todo` are promises the OMedia Controls plan
 has not reached yet (see OMEDIA-PLAN.md).
 
 ## Handy commands
@@ -398,6 +440,101 @@ busctl --user monitor org.mpris.MediaPlayer2.archamp   # who is sending what
 Main-process code such as `mpris.js` can be tested in a small Electron script
 with no window. If that script also serves D-Bus itself, run `busctl`
 asynchronously from it, or it deadlocks waiting on itself.
+
+## Gotchas worth not relearning
+
+- **Chromium has no ALAC decoder**, and `.m4a` is only a container: AAC in it plays, Apple Lossless
+  fails with MEDIA_ERR_SRC_NOT_SUPPORTED (`canPlayType('audio/mp4; codecs="alac"')` is `""`; FLAC,
+  also in MP4, is fine). `alac.js` decodes ALAC to a cached FLAC when the player asks for it
+  (2026-11-07, for Trove's recordings).
+- **Handling `file://` (protocol.handle) takes over every file load**, and Electron's pass-through
+  (`net.fetch(request, { bypassCustomProtocolHandlers: true })`) ignores Range and sends no length:
+  Chromium's player then failed on anything bigger than a few hundred kB (a 3.5 MB WAV). So
+  `alac.js` serves all audio itself with byte ranges, and only non-audio passes through. Test a
+  `file://` change with a full-length song, not a short tone. A media element always sends Range; a
+  `fetch()` (webamp's tag read) doesn't, which is how the two are told apart.
+- **A hidden test instance stays silent** (`--hidden` on a fresh `--instance`): even a WAV captured
+  as zeros on a null sink, while MPRIS said Playing and the position moved. Position proves nothing;
+  check sound with WebAudio in a page (an AnalyserNode on the element) instead.
+- **Never `app.relaunch()` to restart archamp.** It starts the new copy while the old one is going
+  down; the single-instance lock is still held, so the new copy hands over its argv and exits,
+  leaving nothing running. `restart.js` waits outside the process instead: a detached shell watches
+  the pid go, then execs `$APPIMAGE`. Inside an AppImage `process.execPath` is on a mount that dies
+  with the process, so the target is always `$APPIMAGE`.
+- **Never run `npm test` while archamp is running**: the running copy's single-instance lock
+  swallows the test instance. Quit it over MPRIS (`Quit`; the session comes back on relaunch, same
+  track, paused), then check `busctl --user list | grep -c archamp` prints 0 before starting.
+  The same goes for another checkout's test run (a worktree's suite): two suites at once share the
+  session bus and the tray, and one run comes back with relaunches exiting 0 and a tray icon nobody
+  asked for (2026-12-18, 8 failures, against 1 when run alone).
+  That is plain `npm test`: `test:headless` runs have a bus and a display each, and three side by side
+  (started 3 s apart) were all green (2026-12-31).
+- **`test/mpris-conformance.mjs` can fail a single, different test on a clean run** (a saved EQ
+  file read while still 0 bytes: wait for the bytes, not the name). These are
+  timing races against a live player, not regressions; the waits in that file are what to tighten.
+  Don't trust one red run, and don't trust one green one either.
+  Wait for the value, not for a value: `becomes` (a property), `bandsBecome` (all ten bands) and
+  `titlesBecome` (the whole list, tags read) do. A plain
+  `waitFor(() => get(…))` takes the first truthy answer, and the old one is truthy too: until 2026-12-31 (#14)
+  the speed test failed one run in three on an unchanged 1, and the equalizer tests read the bands when only
+  the first had landed. A test that fails within about 250 ms is usually this.
+  A player that pauses by itself mid-test is probably OMedia Controls: with "Pause others" on, anything that starts
+  playing on the desktop pauses the test's archamp ("the end of the playlist stops on the last track" timed out
+  that way, 2026-12-31). Only plain `npm test` is within its reach: `test:headless` has its own bus.
+  "Raise pulls the window back to the front" failed every run on 2026-12-10 (Hyprland, an embedded
+  `--instance` copy running beside it) on Electron 44.12.1 and 44.12.2 alike: Hyprland never handed focus
+  back. It did the same on 2026-12-16 on 44.13.0 and 44.13.1 alike (red in most runs on both, green in some),
+  and on 2026-12-17 on 44.13.1 and 44.13.2 (red in most runs on both). That day one or two other MPRIS tests
+  failed in most runs on both versions alike, on an idle machine too (load average 1 to 2, three
+  `test/mpris-conformance.mjs` runs each): "a restart comes back where it left off, paused" (its Pause, sent the
+  moment Playing is reported, is still Playing 15 s later; 2 of 3 runs on 44.13.1, 3 of 3 on 44.13.2), "archamp's
+  own MoveTrack reorders the list", playback speed. On 2026-12-18 (load average 4 to 21) 44.13.2 and 44.13.3
+  showed the same set: Raise, "restart…paused" and playback speed in most runs, with MoveTrack and playlist-walking
+  tests joining at the highest load. One 44.13.3 run collapsed mid-way ("archamp exited with 0" on relaunch, then
+  20 tests failing in 1 ms each) while an embedded copy from another app quit; a cascade like that is the
+  environment, so rerun before reading anything into it. A mixed comparison misleads: four loaded runs of 44.13.1
+  against eight of 44.13.2 looked like a regression until both ran idle. Compare like with like. A red Raise test is checked against the previous Electron before blaming the raise.
+  "a restart comes back where it left off, paused" was a real bug, not a race in the test (fixed 2026-12-31, #14):
+  webamp's `play()` says Playing once the audio element's promise settles, even when a pause called the start off,
+  so a Pause just after a track change was lost 4 times in 20 on an idle machine. `play-guard.js` keeps such a
+  promise from settling. That false Playing hid a second bug: Next while the first track was starting left the
+  player silent. MPRIS Position is worked out from the status, so it moves even then; to tell whether a player really
+  plays, wait past the track's end and see whether it moved on. A test that is red in most runs on every version is worth reproducing alone first.
+- **Security bumps** (2026-12-04): `tar` 7.x has no fixed release (only 8.x) and `minimatch` 10.x none (only 11.x);
+  electron-builder 26.18, `@electron/rebuild` 4.2 and node-gyp 13 all still ask for `tar ^7` and `minimatch ^10`.
+  Since 2026-12-21 they are forced with overrides instead of waiting for a parent (the `overrides` entry below). Raise `electron` and `cross-spawn` with `npm install`/`npm update
+  --ignore-scripts`, then `node node_modules/electron/install.js`; the AppImage needs `npm run dist` to ship it.
+- `busctl --user -- …`: the `--` is required, or a negative number is read as an option.
+- **AppImage builds are not byte-reproducible.** To tell whether a build carries a commit, compare
+  the asar's contents, not the file's size or hash.
+- **A GitHub release is not readable the instant `gh release create` returns**: the releases API
+  can list only the previous tag for a few seconds. Wait and read again before deciding the updater
+  is broken.
+- **`/proc/<pid>/environ` reads empty for archamp** (Chromium overwrites that memory to set its
+  process title): observe the environment from inside the process.
+- **Chromium recomputes `-webkit-app-region` drag regions only when the elements carrying them
+  change**, so the first drag after a window is shown did nothing until `refreshDragRegions` started
+  nudging a class after every show.
+- **The `overrides` under `app-builder-lib` force security fixes electron-builder doesn't allow
+  yet** (2026-12-21: tar 8, minimatch 11, plist 5; even electron-builder 26.18.0 still asks for tar 7,
+  minimatch 10 and plist exactly 3.1.0). Key each one by its old major (`"minimatch@10"`), not by
+  bare name: a bare `minimatch` would also replace the minimatch 3 and 5 that glob 7 and filelist
+  need. The new majors are ESM; app-builder-lib's `require` loads them through Node's require(esm).
+  Proof that nothing shipped changed: `npm run dist`, then compare the extracted `app.asar` and the
+  sha256 of every file in `dist/linux-unpacked` with the installed build's. Only the packaged
+  `package.json` differed. Drop an entry only once nothing under app-builder-lib asks for the old
+  major: node-gyp (under `@electron/rebuild`) also asks for tar 7, so check `npm ls <pkg>` after
+  removing it, not just electron-builder's own ranges.
+  Each floor is the first release OSV reports clean (tar 8.2.2, minimatch 11.0.25), not the major's
+  first release: tar 8.0.0 and minimatch 11.0.1 had advisories of their own, and the first pins were
+  flagged again the same day. When raising a floor, npm keeps a nested entry left below it
+  (`app-builder-lib/node_modules/minimatch` stayed 11.0.1 through `npm update`): delete that entry
+  from the lockfile and run `npm install --package-lock-only --ignore-scripts` again.
+  Pinning minimatch to one version left two nested copies (2026-12-30): delete the top-level
+  `minimatch` and `brace-expansion` entries first, and it stays one shared copy.
+  Shield can list a package forced here as "waiting on upstream" (it did for minimatch): the parent's
+  range doesn't matter for these, so ask OSV for the fixed version and raise the floor.
+  Ask OSV about that version too: tar 8.2.1 fixed one advisory and had another, clean only in 8.2.2.
 
 ## Known limitations
 
@@ -429,6 +566,23 @@ asynchronously from it, or it deadlocks waiting on itself.
   warning at startup.
 
 ## Next up
+
+### Other operating systems (decided 2026-09-19, not started)
+
+This is the next piece of work, whenever it starts; nothing else is planned.
+
+- **From the audit:** 5,853 lines, of which about 1,700 (29%) are Linux system integration:
+  `mpris.js` (1,140), `desktop.js` (248), `theme.js` (176, already degrades gracefully),
+  `updater.js` + `restart.js` (130), plus the tray and `transparent: true` in `main.js`. Exactly one
+  `process.platform` branch, and no native modules (`dbus-native` is plain JavaScript).
+- **Decisions:** full system integration on macOS and Windows (SMTC on Windows,
+  MPNowPlayingInfoCenter on macOS, accepting native modules for them); Linux breadth first (other
+  desktops and compositors); macOS ships unsigned (no paid developer account; users right-click →
+  Open).
+- **Structure:** a `platform/` layer behind `integrate()`, `nowPlaying()`, `mediaKeys()`,
+  `update()` and `restart()`, with today's Linux code becoming `platform/linux.js`.
+- 1.1.0's GNOME tray-host check and KDE colour scheme are alpha, never run on their target
+  desktops: test them there before calling them support.
 
 Both of the old entries here — loading a music library folder at startup and a
 proper `.desktop` launcher — shipped in 1.0. What is left is the options menu.
